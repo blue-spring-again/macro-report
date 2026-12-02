@@ -23,25 +23,34 @@ KST = dt.timezone(dt.timedelta(hours=9))
 # 표시 순서 = 스와이프 순서
 # sym: Yahoo Finance 심볼 / unit: "yield"면 금리(%), 등락은 bp로 표시 / crypto: 24시간 거래 자산
 ASSETS = [
+    # 수급
+    dict(name="코스피 투자자별 누적 순매수", group="수급", src="naver_flow", dec=1),
+    dict(name="외국인 코스피 누적 순매수 (주간)", group="수급", src="naver_flow_foreign", dec=1),
+    # 주가지수
     dict(name="나스닥", group="주가지수", sym="^IXIC", dec=2),
     dict(name="코스피", group="주가지수", sym="^KS11", dec=2),
-    dict(name="코스피 투자자별 누적 순매수", group="주가지수", src="naver_flow", dec=1),
     dict(name="코스닥150 (KODEX ETF)", group="주가지수", sym="229200.KS", dec=0),
     dict(name="니케이225", group="주가지수", sym="^N225", dec=2),
-    dict(name="삼성전자", group="AI·테크", sym="005930.KS", dec=0),
-    dict(name="SK하이닉스", group="AI·테크", sym="000660.KS", dec=0),
-    dict(name="엔비디아", group="AI·테크", sym="NVDA", dec=2),
-    dict(name="앤트로픽 (ANT)", group="AI·테크", sym="ANT", dec=2),
-    dict(name="소프트뱅크", group="AI·테크", sym="9984.T", dec=0),
-    dict(name="오라클", group="AI·테크", sym="ORCL", dec=2),
+    # 금리
     dict(name="미국채 10년", group="금리", sym="^TNX", dec=3, unit="yield"),
     dict(name="한국채 3년", group="금리", src="ecos", dec=3, unit="yield"),
-    dict(name="WTI 원유", group="원자재", sym="CL=F", dec=2),
-    dict(name="금", group="원자재", sym="GC=F", dec=1),
+    # 환율
     dict(name="달러인덱스", group="환율", sym="DX-Y.NYB", dec=2),
     dict(name="USD/KRW", group="환율", sym="KRW=X", dec=2),
     dict(name="USD/JPY", group="환율", sym="JPY=X", dec=2),
+    # 원자재
+    dict(name="WTI 원유", group="원자재", sym="CL=F", dec=2),
+    dict(name="금", group="원자재", sym="GC=F", dec=1),
+    # 개별주식
+    dict(name="삼성전자", group="개별주식", sym="005930.KS", dec=0),
+    dict(name="SK하이닉스", group="개별주식", sym="000660.KS", dec=0),
+    dict(name="엔비디아", group="개별주식", sym="NVDA", dec=2),
+    dict(name="앤트로픽 (ANT)", group="개별주식", sym="ANT", dec=2),
+    dict(name="소프트뱅크", group="개별주식", sym="9984.T", dec=0),
+    dict(name="오라클", group="개별주식", sym="ORCL", dec=2),
+    # 변동성
     dict(name="VIX", group="변동성", sym="^VIX", dec=2),
+    # 코인
     dict(name="비트코인", group="코인", sym="BTC-USD", dec=0, crypto=True),
 ]
 
@@ -203,21 +212,38 @@ def fetch_naver_flow(start, end):
     return rows
 
 
+_FLOW_CACHE = {}
+
+
+def flow_daily():
+    """2년 전(=0) 이후 전일까지 일별 누적 순매수(조원) DataFrame(p/f/i). 두 수급 차트가 공유하며 수집은 1회만."""
+    if "v" not in _FLOW_CACHE:
+        try:
+            today = dt.datetime.now(KST).date()
+            start = (pd.Timestamp(today) - pd.DateOffset(years=2)).date()
+            rows = {d: v for d, v in fetch_naver_flow(start, today).items() if start < d < today}
+            if len(rows) < 100:
+                raise RuntimeError(f"수급 데이터가 부족해요 ({len(rows)}일)")
+            first = min(rows)
+            if (first - start).days > 14:
+                raise RuntimeError(f"2년치 수급을 다 못 가져왔어요 (가장 오래된 날짜 {first})")
+            df = pd.DataFrame.from_dict(rows, orient="index", columns=["p", "f", "i"]).sort_index()
+            df.index = pd.DatetimeIndex(df.index)
+            med = float(df.abs().median().max())  # 억원이면 수천, 백만원이면 수십만, 원이면 수천억 이상
+            div = 1.0 if med < 50_000 else (100.0 if med < 5e7 else 1e8)
+            print(f"[DIAG] 수급 일별 규모 중앙값 {med:,.0f} -> 억원 환산 나누기 {div:g}")
+            _FLOW_CACHE["v"] = ("ok", start, (df / div).cumsum() / 10000)  # 억원 -> 조원
+        except Exception as e:  # noqa: BLE001
+            _FLOW_CACHE["v"] = ("err", e, None)
+    state, a, b = _FLOW_CACHE["v"]
+    if state == "err":
+        raise a
+    return a, b
+
+
 def build_flow(a):
-    """2년 전(=0) 대비 전일까지 누적 순매수(조원)."""
-    today = dt.datetime.now(KST).date()
-    start = (pd.Timestamp(today) - pd.DateOffset(years=2)).date()
-    rows = {d: v for d, v in fetch_naver_flow(start, today).items() if start < d < today}
-    if len(rows) < 100:
-        raise RuntimeError(f"수급 데이터가 부족해요 ({len(rows)}일)")
-    first = min(rows)
-    if (first - start).days > 14:
-        raise RuntimeError(f"2년치 수급을 다 못 가져왔어요 (가장 오래된 날짜 {first})")
-    df = pd.DataFrame.from_dict(rows, orient="index", columns=["p", "f", "i"]).sort_index()
-    med = float(df.abs().median().max())  # 일별 규모 점검: 억원이면 수천, 백만원이면 수십만, 원이면 수천억 이상
-    div = 1.0 if med < 50_000 else (100.0 if med < 5e7 else 1e8)
-    print(f"[DIAG] 수급 일별 규모 중앙값 {med:,.0f} -> 억원 환산 나누기 {div:g}")
-    cum = (df / div).cumsum() / 10000  # 억원 -> 조원
+    """개인·외국인·기관계 일별 누적 순매수(조원)."""
+    start, cum = flow_daily()
     t = [start.strftime("%Y-%m-%d")] + [d.strftime("%Y-%m-%d") for d in cum.index]
     ser = {k: [0.0] + [round(float(x), 3) for x in cum[k]] for k in ("p", "f", "i")}
     return {
@@ -226,6 +252,29 @@ def build_flow(a):
         "asof": t[-1],
         "last": {k: ser[k][-1] for k in ser},
         "series": {"t": t, **ser},
+    }
+
+
+def build_flow_foreign(a):
+    """외국인 코스피 누적 순매수를 주간(금요일 기준 주) 값으로 표본화 + 4주 이동평균."""
+    start, cum = flow_daily()
+    f = cum["f"]
+    wk = f.index.to_period("W-FRI")
+    last_day = f.index.to_series().groupby(wk).max()  # 주의 마지막 실제 거래일
+    wval = f.groupby(wk).last()
+    t = [start.strftime("%Y-%m-%d")] + [pd.Timestamp(d).strftime("%Y-%m-%d") for d in last_day.values]
+    v = pd.Series([0.0] + [float(x) for x in wval.values])
+    ma4 = v.rolling(4).mean()
+    return {
+        "kind": "fweekly",
+        "start": t[0],
+        "asof": t[-1],
+        "last": {"v": round(float(v.iloc[-1]), 3), "ma4": None if pd.isna(ma4.iloc[-1]) else round(float(ma4.iloc[-1]), 3)},
+        "series": {
+            "t": t,
+            "v": [round(float(x), 3) for x in v],
+            "ma4": [None if pd.isna(x) else round(float(x), 3) for x in ma4],
+        },
     }
 
 
@@ -292,6 +341,8 @@ def pack(d):
 def build(a):
     if a.get("src") == "naver_flow":
         return build_flow(a)
+    if a.get("src") == "naver_flow_foreign":
+        return build_flow_foreign(a)
     is_line = a.get("src") == "ecos"
     df = fetch_ecos() if is_line else fetch_yf(a["sym"])
     df = clean(df, a.get("crypto", False))
@@ -416,6 +467,10 @@ const MA_COLORS = ['#1c6fd1', '#e03131', '#000000', '#f2b600'];
 const BB_UP = '#1c6fd1', BB_LO = '#e03131';
 const FLOW = [['개인', 'p', '#e8590c'], ['외국인', 'f', '#1c6fd1'], ['기관계', 'i', '#2f9e44']];
 const sgn = v => v > 0 ? '+' : v < 0 ? '-' : '';
+const isFlow = a => a.kind === 'flow' || a.kind === 'fweekly';
+const FW_COLOR = '#1c6fd1', FW_MA = '#f08c00';
+const fwTxt = (a, big) => `<div class="fl${big ? ' big' : ''}"><span><i style="color:${FW_COLOR};font-style:normal">●</i> 누적 <b class="${dirCls(a.last.v)}">${sgn(a.last.v)}${fmt(Math.abs(a.last.v), 1)}조</b></span>` +
+  (a.last.ma4 == null ? '' : `<span><i style="color:${FW_MA};font-style:normal">●</i> 4주 이평 <b class="${dirCls(a.last.ma4)}">${sgn(a.last.ma4)}${fmt(Math.abs(a.last.ma4), 1)}조</b></span>`) + '</div>';
 const flowTxt = (a, big) => `<div class="fl${big ? ' big' : ''}">` + FLOW.map(([l, k, c]) =>
   `<span><i style="color:${c};font-style:normal">●</i> ${l} <b class="${dirCls(a.last[k])}">${sgn(a.last[k])}${fmt(Math.abs(a.last[k]), 1)}조</b></span>`).join('') + '</div>';
 
@@ -435,6 +490,8 @@ function summarySlide() {
       if (a.group !== g) return;
       h += a.error
         ? `<div class="row" data-go="${i + 1}"><span>${a.name}</span><span class="sub">데이터 없음</span></div>`
+        : a.kind === 'fweekly'
+        ? `<div class="row flow" data-go="${i + 1}"><span>${a.name}<small>${a.start.slice(2)} = 0</small></span>${fwTxt(a, false)}</div>`
         : a.kind === 'flow'
         ? `<div class="row flow" data-go="${i + 1}"><span>${a.name}<small>${a.start.slice(2)} = 0</small></span>${flowTxt(a, false)}</div>`
         : `<div class="row" data-go="${i + 1}"><span>${a.name}<small>${a.asof.slice(5)}</small></span><span class="v">${priceTxt(a)}</span><span class="c ${dirCls(a.chg)}">${chgTxt(a)}</span></div>`;
@@ -445,7 +502,10 @@ function summarySlide() {
 
 function assetSlide(a, i) {
   if (a.error) return `<div class="grp">${a.group}</div><h2>${a.name}</h2><p class="sub">데이터를 가져오지 못했어요.<br>${a.error}</p>`;
-  if (a.kind === 'flow') return `<div class="grp">${a.group}</div><h2>${a.name}</h2>${flowTxt(a, true)}
+  if (a.kind === 'fweekly') return `<div class="grp">${a.group}</div><h2>${a.name}</h2>${fwTxt(a, true)}
+    <div class="sub">${a.start} = 0 기준 · 주간 값(주 마지막 거래일) · ${a.asof}까지 · 단위 조원</div>
+    <div class="chart" id="ch${i}"></div><div class="legend" id="lg${i}"></div>`;
+  if (a.kind === 'flow') return `<div class="grp">${a.group}</div>${a.group}</div><h2>${a.name}</h2>${flowTxt(a, true)}
     <div class="sub">${a.start} = 0 기준 · ${a.asof}까지 · 단위 조원</div>
     <div class="chart" id="ch${i}"></div><div class="legend" id="lg${i}"></div>`;
   return `<div class="grp">${a.group}</div><h2>${a.name}</h2>
@@ -501,6 +561,27 @@ function makeFlowChart(a, el) {
   return {chart, el};
 }
 
+function makeFwChart(a, el) {
+  const chart = LightweightCharts.createChart(el, {
+    width: el.clientWidth, height: el.clientHeight,
+    layout: {background: {color: 'transparent'}, textColor: C('--sub')},
+    grid: {vertLines: {color: C('--line')}, horzLines: {color: C('--line')}},
+    rightPriceScale: {borderColor: C('--line')},
+    timeScale: {borderColor: C('--line')},
+    handleScroll: false, handleScale: false,
+  });
+  const fmtOpt = {type: 'price', precision: 1, minMove: 0.1};
+  const main = chart.addLineSeries({color: FW_COLOR, lineWidth: 2, priceLineVisible: false, crosshairMarkerVisible: false,
+    pointMarkersVisible: true, pointMarkersRadius: 3, priceFormat: fmtOpt});
+  const ma = chart.addLineSeries({color: FW_MA, lineWidth: 2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false, priceFormat: fmtOpt});
+  const t = a.series.t;
+  main.setData(t.map((x, j) => ({time: x, value: a.series.v[j]})));
+  ma.setData(t.map((x, j) => a.series.ma4[j] == null ? null : {time: x, value: a.series.ma4[j]}).filter(Boolean));
+  main.createPriceLine({price: 0, color: C('--sub'), lineWidth: 1, lineStyle: 2, axisLabelVisible: false});
+  chart.timeScale().fitContent();
+  return {chart, el};
+}
+
 function setData(s, a) {
   const d = a[tf], t = d.t;
   const line = k => t.map((x, i) => d[k][i] == null ? null : {time: x, value: d[k][i]}).filter(Boolean);
@@ -522,7 +603,7 @@ function legendHtml() {
 
 function applyAll() {
   items.forEach((a, i) => {
-    if (a.error || !charts[i] || a.kind === 'flow') return;
+    if (a.error || !charts[i] || isFlow(a)) return;
     setData(charts[i], a);
     $('#lg' + i).innerHTML = legendHtml();
   });
@@ -537,7 +618,8 @@ if (typeof LightweightCharts === 'undefined') {
   items.forEach((a, i) => {
     if (a.error) return;
     const el = document.getElementById('ch' + i);
-    charts[i] = a.kind === 'flow' ? makeFlowChart(a, el) : makeChart(a, el);
+    charts[i] = a.kind === 'flow' ? makeFlowChart(a, el) : a.kind === 'fweekly' ? makeFwChart(a, el) : makeChart(a, el);
+    if (a.kind === 'fweekly') $('#lg' + i).innerHTML = `<span style="color:${FW_COLOR}">● 외국인 누적(주간)</span><span style="color:${FW_MA}">● 4주 이동평균</span><span class="sub">마지막 점은 진행 중인 주</span>`;
     if (a.kind === 'flow') $('#lg' + i).innerHTML = FLOW.map(([l, k, c]) => `<span style="color:${c}">● ${l}</span>`).join('') + '<span class="sub">2년 전 = 0 기준 누적</span>';
   });
 }
@@ -557,7 +639,7 @@ track.addEventListener('scroll', () => {
   if (n !== cur) { cur = n; $('#pos').textContent = `${cur + 1}/${total}`; syncCtl(); }
 }, {passive: true});
 $('#pos').textContent = `1/${total}`;
-const syncCtl = () => $('#vc').classList.toggle('off', cur === 0 || (items[cur - 1] || {}).kind === 'flow');
+const syncCtl = () => $('#vc').classList.toggle('off', cur === 0 || isFlow(items[cur - 1] || {}));
 syncCtl();
 // 한 번에 이동(제목 → 1페이지, 요약표 → 해당 종목): 중간 슬라이드를 지나지 않고 페이드로 전환.
 // 좌우 스와이프와 ‹ › 버튼은 기존 슬라이드 애니메이션을 유지.
