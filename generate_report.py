@@ -11,6 +11,7 @@ import os
 import re
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pandas as pd
@@ -85,44 +86,120 @@ def fetch_ecos():
     return pd.DataFrame({"Open": s, "High": s, "Low": s, "Close": s})
 
 
-def parse_flow_page(html):
-    """네이버 금융 '투자자별 매매동향(일별)' 표에서 (날짜, [개인, 외국인, 기관계]) 추출. 단위: 억원."""
-    ths = [re.sub(r"<[^>]+>|&nbsp;", "", t).strip() for t in re.findall(r"<th[^>]*>(.*?)</th>", html, re.S)]
-    order = [t for t in ths if t in ("개인", "외국인", "기관계")]
-    pos = {k: i + 1 for i, k in enumerate(order)} if len(order) == 3 and len(set(order)) == 3 else {"개인": 1, "외국인": 2, "기관계": 3}
-    out = []
-    for tr in re.findall(r"<tr[^>]*>(.*?)</tr>", html, re.S):
-        tds = [re.sub(r"<[^>]+>|&nbsp;", "", t).strip() for t in re.findall(r"<td[^>]*>(.*?)</td>", tr, re.S)]
-        if len(tds) < 4 or not re.fullmatch(r"\d{2,4}\.\d{2}\.\d{2}", tds[0]):
-            continue
+FLOW_URL = "https://m.stock.naver.com/api/index/KOSPI/trend?bizdate={d}"
+FLOW_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1",
+    "Referer": "https://m.stock.naver.com/",
+    "Accept": "application/json",
+}
+_SUBJECTS = {"p": ("personal", "individual", "retail"), "f": ("foreign",), "i": ("institution", "organ", "orgn")}
+
+
+def _to_num(x):
+    if isinstance(x, bool):
+        return None
+    if isinstance(x, (int, float)):
+        return float(x)
+    if isinstance(x, str):
         try:
-            fmt = "%Y.%m.%d" if len(tds[0]) == 10 else "%y.%m.%d"
-            d = dt.datetime.strptime(tds[0], fmt).date()
-            vals = [float(tds[pos[k]].replace(",", "").replace("+", "")) for k in ("개인", "외국인", "기관계")]
-        except (ValueError, IndexError):
-            continue
-        out.append((d, vals))
+            return float(x.replace(",", "").replace("+", "").strip())
+        except ValueError:
+            return None
+    return None
+
+
+def _records(obj):
+    """JSON 어디에 있든 개인·외국인·기관 값을 모두 가진 dict를 찾아 (날짜 또는 None, [개인, 외국인, 기관]) 목록으로 반환."""
+    out = []
+    if isinstance(obj, dict):
+        cands = {"p": [], "f": [], "i": []}
+        for k, v in obj.items():
+            lk, num = str(k).lower(), _to_num(v)
+            if num is None:
+                continue
+            for sub, keys in _SUBJECTS.items():
+                if any(t in lk for t in keys):
+                    cands[sub].append((lk, num))
+        if all(cands.values()):
+            def pick(c):  # value/net/amount 같은 이름을 우선
+                pref = [x for x in c if any(t in x[0] for t in ("value", "net", "amount", "trade"))]
+                return (pref or c)[0][1]
+            date = None
+            for k in ("bizdate", "date", "tradedate", "localtradedat"):
+                for kk in obj:
+                    if str(kk).lower() == k:
+                        m = re.search(r"(\d{4})-?(\d{2})-?(\d{2})", str(obj[kk]))
+                        if m:
+                            date = dt.date(int(m[1]), int(m[2]), int(m[3]))
+                            break
+                if date:
+                    break
+            return [(date, [pick(cands["p"]), pick(cands["f"]), pick(cands["i"])])]
+        for v in obj.values():
+            out += _records(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            out += _records(v)
     return out
 
 
+def _flow_day(d):
+    """하루치 응답(JSON, 원문). 네이버 모바일 API는 과거 날짜(bizdate) 조회가 됩니다."""
+    url = FLOW_URL.format(d=d.strftime("%Y%m%d"))
+    last = "알 수 없음"
+    for i in range(3):
+        try:
+            r = requests.get(url, headers=FLOW_HEADERS, timeout=20)
+            if r.status_code == 200:
+                return r.json(), r.text
+            last = f"HTTP {r.status_code}"
+        except Exception as e:  # noqa: BLE001
+            last = str(e)[:80]
+        time.sleep(1 + i)
+    raise RuntimeError(last)
+
+
 def fetch_naver_flow(start, end):
-    """코스피(sosok=01) 일별 투자자별 순매수를 최신→과거 순으로 페이지를 넘기며 수집."""
-    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"}
-    rows = {}
-    for page in range(1, 101):
-        url = f"https://finance.naver.com/sise/investorDealTrendDay.naver?bizdate={end.strftime('%Y%m%d')}&sosok=01&page={page}"
-        r = requests.get(url, headers=headers, timeout=20)
-        r.raise_for_status()
-        r.encoding = "euc-kr"
-        found = parse_flow_page(r.text)
-        if not found:
-            break
-        before = len(rows)
-        for d, v in found:
-            rows.setdefault(d, v)
-        if len(rows) == before or min(d for d, _ in found) <= start:
-            break
-        time.sleep(0.3)
+    """start~end 사이 평일을 하루씩 조회해 {날짜: [개인, 외국인, 기관계]} 반환 (단위는 응답 그대로)."""
+    days = [x.date() for x in pd.bdate_range(start + dt.timedelta(days=1), end - dt.timedelta(days=1))]
+    if not days:
+        raise RuntimeError("조회할 날짜가 없어요")
+
+    # 1) 응답 형식 점검: 해석이 안 되면 바로 중단하고 원문 일부를 오류로 표시
+    try:
+        probe, raw = _flow_day(days[-1])
+    except Exception as e:  # noqa: BLE001
+        raise RuntimeError(f"수급 API 접속 실패: {e}")
+    print("[DIAG] 수급 응답 샘플:", raw[:300].replace("\n", " "))
+    if not _records(probe):
+        raise RuntimeError(f"수급 API 응답을 해석하지 못했어요: {raw[:110]}")
+
+    # 2) 전체 기간 수집
+    def work(d):
+        try:
+            j, _ = _flow_day(d)
+            return d, _records(j)
+        except Exception:  # noqa: BLE001
+            return d, None
+
+    found, bad = {}, 0
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        for d, recs in ex.map(work, days):
+            if recs is None:
+                bad += 1
+                continue
+            for rd, vals in recs:  # 응답에 날짜가 있으면 그 날짜 기준, 없으면 조회한 날짜
+                found.setdefault(rd or d, (vals, rd is not None))
+    if bad > len(days) * 0.3:
+        raise RuntimeError(f"수급 조회 실패가 너무 많아요 ({bad}/{len(days)}일)")
+
+    # 3) 휴장일에 직전 거래일 값이 그대로 돌아오는 경우 제거 (날짜 표기가 없는 응답만 해당)
+    rows, prev = {}, None
+    for d in sorted(found):
+        vals, dated = found[d]
+        if not dated and prev is not None and vals == prev:
+            continue
+        rows[d], prev = vals, vals
     return rows
 
 
@@ -137,7 +214,10 @@ def build_flow(a):
     if (first - start).days > 14:
         raise RuntimeError(f"2년치 수급을 다 못 가져왔어요 (가장 오래된 날짜 {first})")
     df = pd.DataFrame.from_dict(rows, orient="index", columns=["p", "f", "i"]).sort_index()
-    cum = df.cumsum() / 10000  # 억원 -> 조원
+    med = float(df.abs().median().max())  # 일별 규모 점검: 억원이면 수천, 백만원이면 수십만, 원이면 수천억 이상
+    div = 1.0 if med < 50_000 else (100.0 if med < 5e7 else 1e8)
+    print(f"[DIAG] 수급 일별 규모 중앙값 {med:,.0f} -> 억원 환산 나누기 {div:g}")
+    cum = (df / div).cumsum() / 10000  # 억원 -> 조원
     t = [start.strftime("%Y-%m-%d")] + [d.strftime("%Y-%m-%d") for d in cum.index]
     ser = {k: [0.0] + [round(float(x), 3) for x in cum[k]] for k in ("p", "f", "i")}
     return {
@@ -246,7 +326,7 @@ def main():
             print(f"OK   {a['name']} ({item['asof']})")
         except Exception as e:  # noqa: BLE001
             fails += 1
-            item["error"] = str(e)[:120]
+            item["error"] = str(e)[:200]
             print(f"FAIL {a['name']}: {e}", file=sys.stderr)
         items.append(item)
         time.sleep(0.5)
@@ -288,7 +368,7 @@ header{padding:10px 14px 8px;border-bottom:1px solid var(--line)}
 .ctl .off{display:none}
 .vc{display:flex;gap:6px}
 .ctl .pos{font-size:12px;color:var(--sub);min-width:38px;text-align:center}
-#track{flex:1;display:flex;overflow-x:auto;scroll-snap-type:x mandatory;-webkit-overflow-scrolling:touch;overscroll-behavior-x:contain;scrollbar-width:none}
+#track{transition:opacity .16s ease;flex:1;display:flex;overflow-x:auto;scroll-snap-type:x mandatory;-webkit-overflow-scrolling:touch;overscroll-behavior-x:contain;scrollbar-width:none}
 #track::-webkit-scrollbar{display:none}
 .slide{flex:0 0 100%;scroll-snap-align:start;scroll-snap-stop:always;overflow-y:auto;padding:14px 14px 20px}
 .grp{font-size:12px;color:var(--sub);margin:14px 0 4px}
@@ -479,12 +559,27 @@ track.addEventListener('scroll', () => {
 $('#pos').textContent = `1/${total}`;
 const syncCtl = () => $('#vc').classList.toggle('off', cur === 0 || (items[cur - 1] || {}).kind === 'flow');
 syncCtl();
-// 제목 클릭: 중간 슬라이드를 거치지 않고 즉시 1페이지로 이동 (좌우 스와이프·화살표는 기존 애니메이션 유지)
-$('#home').onclick = () => { track.scrollLeft = 0; };
+// 한 번에 이동(제목 → 1페이지, 요약표 → 해당 종목): 중간 슬라이드를 지나지 않고 페이드로 전환.
+// 좌우 스와이프와 ‹ › 버튼은 기존 슬라이드 애니메이션을 유지.
+let jumping = false;
+function jump(n) {
+  n = Math.max(0, Math.min(total - 1, n));
+  if (jumping || n === cur) return;
+  jumping = true;
+  track.style.opacity = '0';
+  setTimeout(() => {
+    track.scrollLeft = n * track.clientWidth;
+    cur = n;
+    $('#pos').textContent = `${cur + 1}/${total}`;
+    syncCtl();
+    requestAnimationFrame(() => { track.style.opacity = '1'; jumping = false; });
+  }, 170);
+}
+$('#home').onclick = () => jump(0);
 $('#prev').onclick = () => go(cur - 1);
 $('#next').onclick = () => go(cur + 1);
 document.addEventListener('keydown', e => { if (e.key === 'ArrowLeft') go(cur - 1); if (e.key === 'ArrowRight') go(cur + 1); });
-document.querySelectorAll('[data-go]').forEach(r => r.onclick = () => go(+r.dataset.go));
+document.querySelectorAll('[data-go]').forEach(r => r.onclick = () => jump(+r.dataset.go));
 
 window.addEventListener('resize', () => {
   Object.values(charts).forEach(s => { s.chart.applyOptions({width: s.el.clientWidth, height: s.el.clientHeight}); s.chart.timeScale().fitContent(); });
