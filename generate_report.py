@@ -8,6 +8,7 @@
 import datetime as dt
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -23,6 +24,7 @@ KST = dt.timezone(dt.timedelta(hours=9))
 ASSETS = [
     dict(name="나스닥", group="주가지수", sym="^IXIC", dec=2),
     dict(name="코스피", group="주가지수", sym="^KS11", dec=2),
+    dict(name="코스피 투자자별 누적 순매수", group="주가지수", src="naver_flow", dec=1),
     dict(name="코스닥150 (KODEX ETF)", group="주가지수", sym="229200.KS", dec=0),
     dict(name="니케이225", group="주가지수", sym="^N225", dec=2),
     dict(name="삼성전자", group="AI·테크", sym="005930.KS", dec=0),
@@ -81,6 +83,70 @@ def fetch_ecos():
         }
     ).sort_index()
     return pd.DataFrame({"Open": s, "High": s, "Low": s, "Close": s})
+
+
+def parse_flow_page(html):
+    """네이버 금융 '투자자별 매매동향(일별)' 표에서 (날짜, [개인, 외국인, 기관계]) 추출. 단위: 억원."""
+    ths = [re.sub(r"<[^>]+>|&nbsp;", "", t).strip() for t in re.findall(r"<th[^>]*>(.*?)</th>", html, re.S)]
+    order = [t for t in ths if t in ("개인", "외국인", "기관계")]
+    pos = {k: i + 1 for i, k in enumerate(order)} if len(order) == 3 and len(set(order)) == 3 else {"개인": 1, "외국인": 2, "기관계": 3}
+    out = []
+    for tr in re.findall(r"<tr[^>]*>(.*?)</tr>", html, re.S):
+        tds = [re.sub(r"<[^>]+>|&nbsp;", "", t).strip() for t in re.findall(r"<td[^>]*>(.*?)</td>", tr, re.S)]
+        if len(tds) < 4 or not re.fullmatch(r"\d{2,4}\.\d{2}\.\d{2}", tds[0]):
+            continue
+        try:
+            fmt = "%Y.%m.%d" if len(tds[0]) == 10 else "%y.%m.%d"
+            d = dt.datetime.strptime(tds[0], fmt).date()
+            vals = [float(tds[pos[k]].replace(",", "").replace("+", "")) for k in ("개인", "외국인", "기관계")]
+        except (ValueError, IndexError):
+            continue
+        out.append((d, vals))
+    return out
+
+
+def fetch_naver_flow(start, end):
+    """코스피(sosok=01) 일별 투자자별 순매수를 최신→과거 순으로 페이지를 넘기며 수집."""
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"}
+    rows = {}
+    for page in range(1, 101):
+        url = f"https://finance.naver.com/sise/investorDealTrendDay.naver?bizdate={end.strftime('%Y%m%d')}&sosok=01&page={page}"
+        r = requests.get(url, headers=headers, timeout=20)
+        r.raise_for_status()
+        r.encoding = "euc-kr"
+        found = parse_flow_page(r.text)
+        if not found:
+            break
+        before = len(rows)
+        for d, v in found:
+            rows.setdefault(d, v)
+        if len(rows) == before or min(d for d, _ in found) <= start:
+            break
+        time.sleep(0.3)
+    return rows
+
+
+def build_flow(a):
+    """2년 전(=0) 대비 전일까지 누적 순매수(조원)."""
+    today = dt.datetime.now(KST).date()
+    start = (pd.Timestamp(today) - pd.DateOffset(years=2)).date()
+    rows = {d: v for d, v in fetch_naver_flow(start, today).items() if start < d < today}
+    if len(rows) < 100:
+        raise RuntimeError(f"수급 데이터가 부족해요 ({len(rows)}일)")
+    first = min(rows)
+    if (first - start).days > 14:
+        raise RuntimeError(f"2년치 수급을 다 못 가져왔어요 (가장 오래된 날짜 {first})")
+    df = pd.DataFrame.from_dict(rows, orient="index", columns=["p", "f", "i"]).sort_index()
+    cum = df.cumsum() / 10000  # 억원 -> 조원
+    t = [start.strftime("%Y-%m-%d")] + [d.strftime("%Y-%m-%d") for d in cum.index]
+    ser = {k: [0.0] + [round(float(x), 3) for x in cum[k]] for k in ("p", "f", "i")}
+    return {
+        "kind": "flow",
+        "start": t[0],
+        "asof": t[-1],
+        "last": {k: ser[k][-1] for k in ser},
+        "series": {"t": t, **ser},
+    }
 
 
 # ---------- 가공 ----------
@@ -144,6 +210,8 @@ def pack(d):
 
 
 def build(a):
+    if a.get("src") == "naver_flow":
+        return build_flow(a)
     is_line = a.get("src") == "ecos"
     df = fetch_ecos() if is_line else fetch_yf(a["sym"])
     df = clean(df, a.get("crypto", False))
@@ -237,6 +305,10 @@ h2{margin:2px 0 6px;font-size:22px;font-weight:700;letter-spacing:-.01em}
 .row .v{font-weight:600}
 .row .c{text-align:right;font-size:13px}
 .row .sub{grid-column:2/4;text-align:right}
+.row.flow{grid-template-columns:1fr}
+.fl{display:flex;gap:14px;flex-wrap:wrap;font-size:13px;margin-top:2px}
+.fl.big{font-size:16px;margin:8px 0 4px;gap:16px}
+.fl b{font-weight:600}
 </style>
 </head>
 <body>
@@ -262,6 +334,10 @@ const charts = {};
 // 이동평균 5/20/60/120: 파랑/빨강/검정/노랑, 볼린저 상한 파랑·하한 빨강
 const MA_COLORS = ['#1c6fd1', '#e03131', '#000000', '#f2b600'];
 const BB_UP = '#1c6fd1', BB_LO = '#e03131';
+const FLOW = [['개인', 'p', '#e8590c'], ['외국인', 'f', '#1c6fd1'], ['기관계', 'i', '#2f9e44']];
+const sgn = v => v > 0 ? '+' : v < 0 ? '-' : '';
+const flowTxt = (a, big) => `<div class="fl${big ? ' big' : ''}">` + FLOW.map(([l, k, c]) =>
+  `<span><i style="color:${c};font-style:normal">●</i> ${l} <b class="${dirCls(a.last[k])}">${sgn(a.last[k])}${fmt(Math.abs(a.last[k]), 1)}조</b></span>`).join('') + '</div>';
 
 const fmt = (v, dec) => v == null ? '-' : v.toLocaleString('ko-KR', {minimumFractionDigits: dec, maximumFractionDigits: dec});
 const dirCls = v => v > 0 ? 'up' : v < 0 ? 'down' : '';
@@ -279,6 +355,8 @@ function summarySlide() {
       if (a.group !== g) return;
       h += a.error
         ? `<div class="row" data-go="${i + 1}"><span>${a.name}</span><span class="sub">데이터 없음</span></div>`
+        : a.kind === 'flow'
+        ? `<div class="row flow" data-go="${i + 1}"><span>${a.name}<small>${a.start.slice(2)} = 0</small></span>${flowTxt(a, false)}</div>`
         : `<div class="row" data-go="${i + 1}"><span>${a.name}<small>${a.asof.slice(5)}</small></span><span class="v">${priceTxt(a)}</span><span class="c ${dirCls(a.chg)}">${chgTxt(a)}</span></div>`;
     });
   });
@@ -287,6 +365,9 @@ function summarySlide() {
 
 function assetSlide(a, i) {
   if (a.error) return `<div class="grp">${a.group}</div><h2>${a.name}</h2><p class="sub">데이터를 가져오지 못했어요.<br>${a.error}</p>`;
+  if (a.kind === 'flow') return `<div class="grp">${a.group}</div><h2>${a.name}</h2>${flowTxt(a, true)}
+    <div class="sub">${a.start} = 0 기준 · ${a.asof}까지 · 단위 조원</div>
+    <div class="chart" id="ch${i}"></div><div class="legend" id="lg${i}"></div>`;
   return `<div class="grp">${a.group}</div><h2>${a.name}</h2>
     <div class="px">${priceTxt(a)}<span class="c ${dirCls(a.chg)}">${chgTxt(a)}</span></div>
     <div class="sub">${a.asof} 종가 기준</div>
@@ -321,6 +402,25 @@ function makeChart(a, el) {
   };
 }
 
+function makeFlowChart(a, el) {
+  const chart = LightweightCharts.createChart(el, {
+    width: el.clientWidth, height: el.clientHeight,
+    layout: {background: {color: 'transparent'}, textColor: C('--sub')},
+    grid: {vertLines: {color: C('--line')}, horzLines: {color: C('--line')}},
+    rightPriceScale: {borderColor: C('--line')},
+    timeScale: {borderColor: C('--line')},
+    handleScroll: false, handleScale: false,
+  });
+  FLOW.forEach(([l, k, c], n) => {
+    const sr = chart.addLineSeries({color: c, lineWidth: 2, priceLineVisible: false, lastValueVisible: true, crosshairMarkerVisible: false,
+      priceFormat: {type: 'price', precision: 1, minMove: 0.1}});
+    sr.setData(a.series.t.map((t, j) => ({time: t, value: a.series[k][j]})));
+    if (n === 0) sr.createPriceLine({price: 0, color: C('--sub'), lineWidth: 1, lineStyle: 2, axisLabelVisible: false});
+  });
+  chart.timeScale().fitContent();
+  return {chart, el};
+}
+
 function setData(s, a) {
   const d = a[tf], t = d.t;
   const line = k => t.map((x, i) => d[k][i] == null ? null : {time: x, value: d[k][i]}).filter(Boolean);
@@ -342,7 +442,7 @@ function legendHtml() {
 
 function applyAll() {
   items.forEach((a, i) => {
-    if (a.error || !charts[i]) return;
+    if (a.error || !charts[i] || a.kind === 'flow') return;
     setData(charts[i], a);
     $('#lg' + i).innerHTML = legendHtml();
   });
@@ -354,7 +454,12 @@ function applyAll() {
 if (typeof LightweightCharts === 'undefined') {
   document.querySelectorAll('.chart').forEach(e => { e.innerHTML = '<p class="sub">차트 라이브러리를 불러오지 못했어요. 연결을 확인하고 새로고침해 주세요.</p>'; });
 } else {
-  items.forEach((a, i) => { if (!a.error) charts[i] = makeChart(a, document.getElementById('ch' + i)); });
+  items.forEach((a, i) => {
+    if (a.error) return;
+    const el = document.getElementById('ch' + i);
+    charts[i] = a.kind === 'flow' ? makeFlowChart(a, el) : makeChart(a, el);
+    if (a.kind === 'flow') $('#lg' + i).innerHTML = FLOW.map(([l, k, c]) => `<span style="color:${c}">● ${l}</span>`).join('') + '<span class="sub">2년 전 = 0 기준 누적</span>';
+  });
 }
 applyAll();
 
@@ -372,7 +477,7 @@ track.addEventListener('scroll', () => {
   if (n !== cur) { cur = n; $('#pos').textContent = `${cur + 1}/${total}`; syncCtl(); }
 }, {passive: true});
 $('#pos').textContent = `1/${total}`;
-const syncCtl = () => $('#vc').classList.toggle('off', cur === 0);
+const syncCtl = () => $('#vc').classList.toggle('off', cur === 0 || (items[cur - 1] || {}).kind === 'flow');
 syncCtl();
 $('#home').onclick = () => go(0);
 $('#prev').onclick = () => go(cur - 1);
