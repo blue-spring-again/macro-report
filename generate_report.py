@@ -48,7 +48,7 @@ def fetch_yf(sym):
     last_err = None
     for i in range(3):
         try:
-            df = yf.Ticker(sym).history(period="2y", interval="1d", auto_adjust=False)
+            df = yf.Ticker(sym).history(period="5y", interval="1d", auto_adjust=False)
             if df is not None and not df.empty:
                 return df[["Open", "High", "Low", "Close"]]
         except Exception as e:  # noqa: BLE001
@@ -63,10 +63,10 @@ def fetch_ecos():
     if not key:
         raise RuntimeError("ECOS_API_KEY가 설정되지 않았어요")
     today = dt.datetime.now(KST).date()
-    start = (today - dt.timedelta(days=800)).strftime("%Y%m%d")
+    start = (today - dt.timedelta(days=1900)).strftime("%Y%m%d")
     end = today.strftime("%Y%m%d")
     url = (
-        f"https://ecos.bok.or.kr/api/StatisticSearch/{key}/json/kr/1/1000/"
+        f"https://ecos.bok.or.kr/api/StatisticSearch/{key}/json/kr/1/3000/"
         f"817Y002/D/{start}/{end}/010200000"
     )
     j = requests.get(url, timeout=30).json()
@@ -117,14 +117,14 @@ def to_weekly(df):
     return w
 
 
-def indicators(d, ma_a, ma_b):
+def indicators(d):
     d = d.copy()
     c = d["Close"]
-    d["ma_a"] = c.rolling(ma_a).mean()
-    d["ma_b"] = c.rolling(ma_b).mean()
+    for n in (5, 20, 60, 120):
+        d[f"ma{n}"] = c.rolling(n).mean()
     m = c.rolling(20).mean()
     s = c.rolling(20).std(ddof=0)
-    d["bb_m"], d["bb_u"], d["bb_l"] = m, m + 2 * s, m - 2 * s
+    d["bb_u"], d["bb_l"] = m + 2 * s, m - 2 * s
     return d
 
 
@@ -138,8 +138,8 @@ def pack(d):
     return {
         "t": [x.strftime("%Y-%m-%d") for x in d.index],
         "o": r(d["Open"]), "h": r(d["High"]), "l": r(d["Low"]), "c": r(d["Close"]),
-        "ma_a": r(d["ma_a"]), "ma_b": r(d["ma_b"]),
-        "bb_u": r(d["bb_u"]), "bb_m": r(d["bb_m"]), "bb_l": r(d["bb_l"]),
+        "ma5": r(d["ma5"]), "ma20": r(d["ma20"]), "ma60": r(d["ma60"]), "ma120": r(d["ma120"]),
+        "bb_u": r(d["bb_u"]), "bb_l": r(d["bb_l"]),
     }
 
 
@@ -163,8 +163,8 @@ def build(a):
         "chg": round(chg, 2),
         "cu": cu,
         "asof": df.index[-1].strftime("%Y-%m-%d"),
-        "d": pack(indicators(df, 20, 60)),
-        "w": pack(indicators(to_weekly(df), 10, 20)),
+        "d": pack(indicators(df)),
+        "w": pack(indicators(to_weekly(df))),
     }
 
 
@@ -201,22 +201,24 @@ HTML = r"""<!doctype html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="color-scheme" content="light dark">
+<meta name="color-scheme" content="light">
 <title>데일리 매크로 리포트</title>
 <style>
-:root{--bg:#f7f7f5;--fg:#16181d;--sub:#6b7280;--line:#dcdde0;--chip:#e9eaed;--on:#16181d;--on-fg:#fff;--up:#d6322b;--down:#1c6fd1}
-@media (prefers-color-scheme: dark){:root{--bg:#101216;--fg:#eceef2;--sub:#98a0ad;--line:#272b33;--chip:#1d2128;--on:#eceef2;--on-fg:#101216;--up:#ff5a52;--down:#4c9aff}}
+:root{--bg:#ffffff;--fg:#16181d;--sub:#6b7280;--line:#dcdde0;--chip:#e9eaed;--on:#16181d;--on-fg:#fff;--up:#d6322b;--down:#1c6fd1}
 *{box-sizing:border-box}
+html{color-scheme:light}
 html,body{height:100%;margin:0}
 body{background:var(--bg);color:var(--fg);font-family:-apple-system,BlinkMacSystemFont,"Apple SD Gothic Neo","Noto Sans KR","Segoe UI",sans-serif;display:flex;flex-direction:column;height:100dvh;padding-top:env(safe-area-inset-top);padding-bottom:env(safe-area-inset-bottom);font-variant-numeric:tabular-nums}
 header{padding:10px 14px 8px;border-bottom:1px solid var(--line)}
 .top{display:flex;justify-content:space-between;align-items:baseline;gap:8px}
-.top b{font-size:15px}
+.top .home{font:inherit;font-size:15px;font-weight:700;background:none;border:0;padding:0;color:var(--fg);cursor:pointer;text-align:left}
 .top span{font-size:12px;color:var(--sub)}
 .ctl{display:flex;gap:6px;margin-top:8px;align-items:center}
 .ctl button{font:inherit;font-size:13px;border:0;border-radius:8px;padding:6px 11px;background:var(--chip);color:var(--fg)}
 .ctl button.on{background:var(--on);color:var(--on-fg)}
 .ctl .sp{flex:1}
+.ctl .off{display:none}
+.vc{display:flex;gap:6px}
 .ctl .pos{font-size:12px;color:var(--sub);min-width:38px;text-align:center}
 #track{flex:1;display:flex;overflow-x:auto;scroll-snap-type:x mandatory;-webkit-overflow-scrolling:touch;overscroll-behavior-x:contain;scrollbar-width:none}
 #track::-webkit-scrollbar{display:none}
@@ -239,10 +241,9 @@ h2{margin:2px 0 6px;font-size:22px;font-weight:700;letter-spacing:-.01em}
 </head>
 <body>
 <header>
-  <div class="top"><b>데일리 매크로 리포트</b><span id="gen"></span></div>
+  <div class="top"><button class="home" id="home">데일리 매크로 리포트</button><span id="gen"></span></div>
   <div class="ctl">
-    <button data-tf="d">일봉</button><button data-tf="w">주봉</button>
-    <button data-ind="ma">MA</button><button data-ind="bb">BB</button>
+    <span class="vc" id="vc"><button data-tf="d">일봉</button><button data-tf="w">주봉</button><button data-ind="ma">MA</button><button data-ind="bb">BB</button></span>
     <span class="sp"></span>
     <button id="prev" aria-label="이전">‹</button><span class="pos" id="pos">1/1</span><button id="next" aria-label="다음">›</button>
   </div>
@@ -258,6 +259,9 @@ const $ = s => document.querySelector(s);
 const track = $('#track');
 let tf = 'd', showMA = true, showBB = true;
 const charts = {};
+// 이동평균 5/20/60/120: 파랑/빨강/검정/노랑, 볼린저 상한 파랑·하한 빨강
+const MA_COLORS = ['#1c6fd1', '#e03131', '#000000', '#f2b600'];
+const BB_UP = '#1c6fd1', BB_LO = '#e03131';
 
 const fmt = (v, dec) => v == null ? '-' : v.toLocaleString('ko-KR', {minimumFractionDigits: dec, maximumFractionDigits: dec});
 const dirCls = v => v > 0 ? 'up' : v < 0 ? 'down' : '';
@@ -303,16 +307,17 @@ function makeChart(a, el) {
     handleScroll: false, handleScale: false,
   });
   const main = a.kind === 'line'
-    ? chart.addLineSeries({color: C('--fg'), lineWidth: 2})
+    ? chart.addLineSeries({color: '#0ca678', lineWidth: 2})
     : chart.addCandlestickSeries({upColor: up, downColor: down, borderUpColor: up, borderDownColor: down, wickUpColor: up, wickDownColor: down});
-  const lo = {lineWidth: 1, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false};
+  const lo = {lineWidth: 2, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false};
   return {
     chart, main, el,
-    ma1: chart.addLineSeries({...lo, color: '#f59f00'}),
-    ma2: chart.addLineSeries({...lo, color: '#9c36b5'}),
-    bbu: chart.addLineSeries({...lo, color: '#868e96', lineStyle: 2}),
-    bbm: chart.addLineSeries({...lo, color: '#868e96', lineStyle: 3}),
-    bbl: chart.addLineSeries({...lo, color: '#868e96', lineStyle: 2}),
+    ma5: chart.addLineSeries({...lo, color: MA_COLORS[0]}),
+    ma20: chart.addLineSeries({...lo, color: MA_COLORS[1]}),
+    ma60: chart.addLineSeries({...lo, color: MA_COLORS[2]}),
+    ma120: chart.addLineSeries({...lo, color: MA_COLORS[3]}),
+    bbu: chart.addLineSeries({...lo, color: BB_UP, lineStyle: 2}),
+    bbl: chart.addLineSeries({...lo, color: BB_LO, lineStyle: 2}),
   };
 }
 
@@ -322,18 +327,16 @@ function setData(s, a) {
   s.main.setData(a.kind === 'line'
     ? line('c')
     : t.map((x, i) => ({time: x, open: d.o[i], high: d.h[i], low: d.l[i], close: d.c[i]})));
-  s.ma1.setData(showMA ? line('ma_a') : []);
-  s.ma2.setData(showMA ? line('ma_b') : []);
+  ['ma5', 'ma20', 'ma60', 'ma120'].forEach(k => s[k].setData(showMA ? line(k) : []));
   s.bbu.setData(showBB ? line('bb_u') : []);
-  s.bbm.setData(showBB ? line('bb_m') : []);
   s.bbl.setData(showBB ? line('bb_l') : []);
   s.chart.timeScale().fitContent();
 }
 
 function legendHtml() {
-  const m = tf === 'd' ? ['MA20', 'MA60'] : ['MA10', 'MA20'];
-  return (showMA ? `<span style="color:#f59f00">● ${m[0]}</span><span style="color:#9c36b5">● ${m[1]}</span>` : '') +
-         (showBB ? '<span style="color:#868e96">● 볼린저(20, 2)</span>' : '') +
+  const u = tf === 'd' ? '일' : '주';
+  return (showMA ? [5, 20, 60, 120].map((n, k) => `<span style="color:${MA_COLORS[k]}">● ${n}${u}</span>`).join('') : '') +
+         (showBB ? `<span style="color:${BB_UP}">● BB 상한</span><span style="color:${BB_LO}">● BB 하한</span>` : '') +
          (tf === 'w' ? '<span class="sub">마지막 주봉은 진행 중</span>' : '');
 }
 
@@ -366,9 +369,12 @@ const total = items.length + 1;
 const go = n => track.scrollTo({left: Math.max(0, Math.min(total - 1, n)) * track.clientWidth, behavior: 'smooth'});
 track.addEventListener('scroll', () => {
   const n = Math.round(track.scrollLeft / track.clientWidth);
-  if (n !== cur) { cur = n; $('#pos').textContent = `${cur + 1}/${total}`; }
+  if (n !== cur) { cur = n; $('#pos').textContent = `${cur + 1}/${total}`; syncCtl(); }
 }, {passive: true});
 $('#pos').textContent = `1/${total}`;
+const syncCtl = () => $('#vc').classList.toggle('off', cur === 0);
+syncCtl();
+$('#home').onclick = () => go(0);
 $('#prev').onclick = () => go(cur - 1);
 $('#next').onclick = () => go(cur + 1);
 document.addEventListener('keydown', e => { if (e.key === 'ArrowLeft') go(cur - 1); if (e.key === 'ArrowRight') go(cur + 1); });
