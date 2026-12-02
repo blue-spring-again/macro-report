@@ -479,7 +479,8 @@ track.addEventListener('scroll', () => {
 $('#pos').textContent = `1/${total}`;
 const syncCtl = () => $('#vc').classList.toggle('off', cur === 0 || (items[cur - 1] || {}).kind === 'flow');
 syncCtl();
-$('#home').onclick = () => go(0);
+// 제목 클릭: 중간 슬라이드를 거치지 않고 즉시 1페이지로 이동 (좌우 스와이프·화살표는 기존 애니메이션 유지)
+$('#home').onclick = () => { track.scrollLeft = 0; };
 $('#prev').onclick = () => go(cur - 1);
 $('#next').onclick = () => go(cur + 1);
 document.addEventListener('keydown', e => { if (e.key === 'ArrowLeft') go(cur - 1); if (e.key === 'ArrowRight') go(cur + 1); });
