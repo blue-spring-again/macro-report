@@ -13,6 +13,7 @@ import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import requests
@@ -21,38 +22,63 @@ import yfinance as yf
 KST = dt.timezone(dt.timedelta(hours=9))
 
 # 표시 순서 = 스와이프 순서
-# sym: Yahoo Finance 심볼 / unit: "yield"면 금리(%), 등락은 bp로 표시 / crypto: 24시간 거래 자산
+# sym: Yahoo Finance 심볼 / unit: "yield"면 금리(%), 등락은 bp로 표시
+# mkt: 정규장 마감 시각 규칙(MARKETS 참고). 마감이 끝난 봉만 사용합니다.
 ASSETS = [
     # 수급
     dict(name="코스피 투자자별 누적 순매수", group="수급", src="naver_flow", dec=1),
     dict(name="외국인 코스피 누적 순매수 (주간)", group="수급", src="naver_flow_foreign", dec=1),
     # 주가지수
-    dict(name="나스닥", group="주가지수", sym="^IXIC", dec=2),
-    dict(name="코스피", group="주가지수", sym="^KS11", dec=2),
-    dict(name="코스닥150 (KODEX ETF)", group="주가지수", sym="229200.KS", dec=0),
-    dict(name="니케이225", group="주가지수", sym="^N225", dec=2),
+    dict(name="나스닥", group="주가지수", sym="^IXIC", dec=2, mkt="US"),
+    dict(name="코스피", group="주가지수", sym="^KS11", dec=2, mkt="KR"),
+    dict(name="코스닥", group="주가지수", sym="^KQ11", dec=2, mkt="KR"),
+    dict(name="니케이225", group="주가지수", sym="^N225", dec=2, mkt="JP"),
     # 금리
-    dict(name="미국채 10년", group="금리", sym="^TNX", dec=3, unit="yield"),
+    dict(name="미국채 10년", group="금리", sym="^TNX", dec=3, unit="yield", mkt="US"),
     dict(name="한국채 3년", group="금리", src="ecos", dec=3, unit="yield"),
     # 환율
-    dict(name="달러인덱스", group="환율", sym="DX-Y.NYB", dec=2),
-    dict(name="USD/KRW", group="환율", sym="KRW=X", dec=2),
-    dict(name="USD/JPY", group="환율", sym="JPY=X", dec=2),
+    dict(name="달러인덱스", group="환율", sym="DX-Y.NYB", dec=2, mkt="FX"),
+    dict(name="USD/KRW", group="환율", sym="KRW=X", dec=2, mkt="FX"),
+    dict(name="USD/JPY", group="환율", sym="JPY=X", dec=2, mkt="FX"),
     # 원자재
-    dict(name="WTI 원유", group="원자재", sym="CL=F", dec=2),
-    dict(name="금", group="원자재", sym="GC=F", dec=1),
+    dict(name="WTI 원유", group="원자재", sym="CL=F", dec=2, mkt="CL"),
+    dict(name="금", group="원자재", sym="GC=F", dec=1, mkt="GC"),
     # 개별주식
-    dict(name="삼성전자", group="개별주식", sym="005930.KS", dec=0),
-    dict(name="SK하이닉스", group="개별주식", sym="000660.KS", dec=0),
-    dict(name="엔비디아", group="개별주식", sym="NVDA", dec=2),
-    dict(name="앤트로픽 (ANT)", group="개별주식", sym="ANT", dec=2),
-    dict(name="소프트뱅크", group="개별주식", sym="9984.T", dec=0),
-    dict(name="오라클", group="개별주식", sym="ORCL", dec=2),
+    dict(name="삼성전자", group="개별주식", sym="005930.KS", dec=0, mkt="KR"),
+    dict(name="SK하이닉스", group="개별주식", sym="000660.KS", dec=0, mkt="KR"),
+    dict(name="엔비디아", group="개별주식", sym="NVDA", dec=2, mkt="US"),
+    dict(name="앤트로픽 (ANT)", group="개별주식", sym="ANT", dec=2, mkt="US"),
+    dict(name="소프트뱅크", group="개별주식", sym="9984.T", dec=0, mkt="JP"),
+    dict(name="오라클", group="개별주식", sym="ORCL", dec=2, mkt="US"),
     # 변동성
-    dict(name="VIX", group="변동성", sym="^VIX", dec=2),
+    dict(name="VIX", group="변동성", sym="^VIX", dec=2, mkt="VIX"),
     # 코인
-    dict(name="비트코인", group="코인", sym="BTC-USD", dec=0, crypto=True),
+    dict(name="비트코인", group="코인", sym="BTC-USD", dec=0, mkt="CRYPTO"),
 ]
+
+# 시장별 (시간대, 정규장 마감 시각). 그 시각 + 10분이 지난 날짜의 봉만 "마감된 봉"으로 인정.
+# None은 하루가 끝나는 자정(24시간 거래 자산).
+MARKETS = {
+    "KR": ("Asia/Seoul", dt.time(15, 30)),
+    "JP": ("Asia/Tokyo", dt.time(15, 30)),
+    "US": ("America/New_York", dt.time(16, 0)),
+    "VIX": ("America/New_York", dt.time(16, 15)),
+    "CL": ("America/New_York", dt.time(14, 30)),  # WTI 정산 시각
+    "GC": ("America/New_York", dt.time(13, 30)),  # 금 정산 시각
+    "FX": ("America/New_York", dt.time(16, 0)),   # 외환은 뉴욕 오후 4시 기준
+    "CRYPTO": ("UTC", None),
+}
+SESSION_BUFFER = dt.timedelta(minutes=10)
+
+
+def session_done(d, mkt, now):
+    tzname, t = MARKETS[mkt]
+    tz = ZoneInfo(tzname)
+    if t is None:
+        end = dt.datetime.combine(d + dt.timedelta(days=1), dt.time(0), tz)
+    else:
+        end = dt.datetime.combine(d, t, tz)
+    return end + SESSION_BUFFER <= now
 
 
 # ---------- 데이터 수신 ----------
@@ -219,9 +245,12 @@ def flow_daily():
     """2년 전(=0) 이후 전일까지 일별 누적 순매수(조원) DataFrame(p/f/i). 두 수급 차트가 공유하며 수집은 1회만."""
     if "v" not in _FLOW_CACHE:
         try:
-            today = dt.datetime.now(KST).date()
+            now_k = dt.datetime.now(KST)
+            today = now_k.date()
             start = (pd.Timestamp(today) - pd.DateOffset(years=2)).date()
-            rows = {d: v for d, v in fetch_naver_flow(start, today).items() if start < d < today}
+            # 정규장(15:30) 마감 후 16:00 이후면 당일 수급까지, 그 전이면 전 거래일까지
+            last_day = today if now_k.time() >= dt.time(16, 0) else today - dt.timedelta(days=1)
+            rows = {d: v for d, v in fetch_naver_flow(start, last_day + dt.timedelta(days=1)).items() if start < d <= last_day}
             if len(rows) < 100:
                 raise RuntimeError(f"수급 데이터가 부족해요 ({len(rows)}일)")
             first = min(rows)
@@ -279,8 +308,8 @@ def build_flow_foreign(a):
 
 
 # ---------- 가공 ----------
-def clean(df, crypto):
-    """정렬/결측 처리 후 당일(미완성) 봉을 제거."""
+def clean(df, mkt):
+    """정렬/결측 처리 후, 정규장 마감이 끝나지 않은 봉(진행 중인 봉)만 제거."""
     df = df.copy()
     if getattr(df.index, "tz", None) is not None:
         df.index = df.index.tz_localize(None)  # 거래소 현지 날짜 유지
@@ -289,10 +318,10 @@ def clean(df, crypto):
     df = df.dropna(subset=["Close"])
     for c in ("Open", "High", "Low"):
         df[c] = df[c].fillna(df["Close"])
-    now = dt.datetime.now(dt.timezone.utc)
-    # 비트코인은 UTC 기준 전일, 나머지는 한국 날짜 기준 오늘 이전 봉만 사용
-    today = now.date() if crypto else now.astimezone(KST).date()
-    df = df[df.index < pd.Timestamp(today)]
+    if mkt:
+        now = dt.datetime.now(dt.timezone.utc)
+        while len(df) and not session_done(df.index[-1].date(), mkt, now):
+            df = df.iloc[:-1]
     if len(df) < 2:
         raise RuntimeError("종가 데이터가 부족해요")
     return df
@@ -324,8 +353,8 @@ def indicators(d):
 
 
 def pack(d):
-    """지표는 전체 구간으로 계산한 뒤, 최근 6개월만 잘라서 내보냄."""
-    d = d[d.index >= d.index.max() - pd.DateOffset(months=6)]
+    """지표는 전체 구간으로 계산한 뒤, 최근 2년치를 내보냄 (화면 기본은 6개월)."""
+    d = d[d.index >= d.index.max() - pd.DateOffset(years=2)]
 
     def r(s):
         return [None if pd.isna(x) else round(float(x), 4) for x in s]
@@ -345,7 +374,7 @@ def build(a):
         return build_flow_foreign(a)
     is_line = a.get("src") == "ecos"
     df = fetch_ecos() if is_line else fetch_yf(a["sym"])
-    df = clean(df, a.get("crypto", False))
+    df = clean(df, a.get("mkt"))
     unit = a.get("unit", "price")
     if unit == "yield" and df["Close"].max() > 20:  # 10배로 표기되는 경우 보정
         df[["Open", "High", "Low", "Close"]] = df[["Open", "High", "Low", "Close"]] / 10
@@ -417,6 +446,7 @@ header{padding:10px 14px 8px;border-bottom:1px solid var(--line)}
 .ctl button.on{background:var(--on);color:var(--on-fg)}
 .ctl .sp{flex:1}
 .ctl .off{display:none}
+.hide{display:none!important}
 .vc{display:flex;gap:6px}
 .ctl .pos{font-size:12px;color:var(--sub);min-width:38px;text-align:center}
 #track{transition:opacity .16s ease;flex:1;display:flex;overflow-x:auto;scroll-snap-type:x mandatory;-webkit-overflow-scrolling:touch;overscroll-behavior-x:contain;scrollbar-width:none}
@@ -450,6 +480,10 @@ h2{margin:2px 0 6px;font-size:22px;font-weight:700;letter-spacing:-.01em}
     <span class="sp"></span>
     <button id="prev" aria-label="이전">‹</button><span class="pos" id="pos">1/1</span><button id="next" aria-label="다음">›</button>
   </div>
+  <div class="ctl" id="rc">
+    <button data-rng="3">3개월</button><button data-rng="6">6개월</button><button data-rng="12">1년</button><button data-rng="24">2년</button>
+    <span class="sp"></span><button id="pan">차트 이동</button>
+  </div>
 </header>
 <main id="track"></main>
 <script src="https://unpkg.com/lightweight-charts@4.2.0/dist/lightweight-charts.standalone.production.js"></script>
@@ -460,7 +494,7 @@ const cs = getComputedStyle(document.documentElement);
 const C = n => cs.getPropertyValue(n).trim();
 const $ = s => document.querySelector(s);
 const track = $('#track');
-let tf = 'd', showMA = true, showBB = true;
+let tf = 'd', showMA = true, showBB = true, rng = 6, panMode = false;
 const charts = {};
 // 이동평균 5/20/60/120: 파랑/빨강/검정/노랑, 볼린저 상한 파랑·하한 빨강
 const MA_COLORS = ['#1c6fd1', '#e03131', '#000000', '#f2b600'];
@@ -480,10 +514,10 @@ const arrow = v => v > 0 ? '▲' : v < 0 ? '▼' : '–';
 const chgTxt = a => `${arrow(a.chg)} ${fmt(Math.abs(a.chg), a.cu === 'bp' ? 1 : 2)}${a.cu}`;
 const priceTxt = a => fmt(a.last, a.dec) + (a.unit === 'yield' ? '%' : '');
 
-$('#gen').textContent = D.generated + ' 생성 · 전일 종가 기준';
+$('#gen').textContent = D.generated + ' 생성 · 마감 종가 기준';
 
 function summarySlide() {
-  let h = '<h2>전일 종가 요약</h2>';
+  let h = '<h2>마감 종가 요약</h2>';
   [...new Set(items.map(i => i.group))].forEach(g => {
     h += `<div class="grp">${g}</div>`;
     items.forEach((a, i) => {
@@ -582,6 +616,16 @@ function makeFwChart(a, el) {
   return {chart, el};
 }
 
+function applyRange(s, a) {
+  const t = a[tf].t;
+  if (!t.length) return;
+  const last = t[t.length - 1];
+  const d = new Date(last + 'T00:00:00Z');
+  d.setUTCMonth(d.getUTCMonth() - rng);
+  try { s.chart.timeScale().setVisibleRange({from: d.toISOString().slice(0, 10), to: last}); }
+  catch (e) { s.chart.timeScale().fitContent(); }
+}
+
 function setData(s, a) {
   const d = a[tf], t = d.t;
   const line = k => t.map((x, i) => d[k][i] == null ? null : {time: x, value: d[k][i]}).filter(Boolean);
@@ -591,7 +635,7 @@ function setData(s, a) {
   ['ma5', 'ma20', 'ma60', 'ma120'].forEach(k => s[k].setData(showMA ? line(k) : []));
   s.bbu.setData(showBB ? line('bb_u') : []);
   s.bbl.setData(showBB ? line('bb_l') : []);
-  s.chart.timeScale().fitContent();
+  applyRange(s, a);
 }
 
 function legendHtml() {
@@ -610,6 +654,7 @@ function applyAll() {
   document.querySelectorAll('[data-tf]').forEach(b => b.classList.toggle('on', b.dataset.tf === tf));
   $('[data-ind=ma]').classList.toggle('on', showMA);
   $('[data-ind=bb]').classList.toggle('on', showBB);
+  document.querySelectorAll('[data-rng]').forEach(b => b.classList.toggle('on', +b.dataset.rng === rng));
 }
 
 if (typeof LightweightCharts === 'undefined') {
@@ -629,6 +674,24 @@ applyAll();
 document.querySelectorAll('[data-tf]').forEach(b => b.onclick = () => { tf = b.dataset.tf; applyAll(); });
 $('[data-ind=ma]').onclick = () => { showMA = !showMA; applyAll(); };
 $('[data-ind=bb]').onclick = () => { showBB = !showBB; applyAll(); };
+document.querySelectorAll('[data-rng]').forEach(b => b.onclick = () => { rng = +b.dataset.rng; applyAll(); });
+$('#pan').onclick = () => { panMode = !panMode; applyPan(); };
+
+// 차트 이동 모드: 켜면 차트를 끌어서 날짜 구간을 옮기고 핀치로 확대/축소 (이때 좌우 스와이프는 잠김)
+function applyPan() {
+  const it = items[cur - 1] || {};
+  const chartPage = cur > 0 && !isFlow(it) && !it.error;
+  track.style.overflowX = (panMode && chartPage) ? 'hidden' : '';
+  $('#pan').classList.toggle('on', panMode);
+  $('#pan').textContent = panMode ? '이동 중 · 스와이프 잠금' : '차트 이동';
+  Object.entries(charts).forEach(([i, s]) => {
+    if (isFlow(items[i])) return;
+    s.chart.applyOptions({
+      handleScroll: panMode ? {mouseWheel: true, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: false} : false,
+      handleScale: panMode ? {mouseWheel: true, pinch: true, axisPressedMouseMove: true, axisDoubleClickReset: true} : false,
+    });
+  });
+}
 
 // 슬라이드 이동
 let cur = 0;
@@ -639,7 +702,13 @@ track.addEventListener('scroll', () => {
   if (n !== cur) { cur = n; $('#pos').textContent = `${cur + 1}/${total}`; syncCtl(); }
 }, {passive: true});
 $('#pos').textContent = `1/${total}`;
-const syncCtl = () => $('#vc').classList.toggle('off', cur === 0 || isFlow(items[cur - 1] || {}));
+const syncCtl = () => {
+  const it = items[cur - 1] || {};
+  const chartPage = cur > 0 && !isFlow(it) && !it.error;
+  $('#vc').classList.toggle('off', !chartPage);
+  $('#rc').classList.toggle('hide', !chartPage);
+  applyPan();
+};
 syncCtl();
 // 한 번에 이동(제목 → 1페이지, 요약표 → 해당 종목): 중간 슬라이드를 지나지 않고 페이드로 전환.
 // 좌우 스와이프와 ‹ › 버튼은 기존 슬라이드 애니메이션을 유지.
@@ -664,7 +733,10 @@ document.addEventListener('keydown', e => { if (e.key === 'ArrowLeft') go(cur - 
 document.querySelectorAll('[data-go]').forEach(r => r.onclick = () => jump(+r.dataset.go));
 
 window.addEventListener('resize', () => {
-  Object.values(charts).forEach(s => { s.chart.applyOptions({width: s.el.clientWidth, height: s.el.clientHeight}); s.chart.timeScale().fitContent(); });
+  Object.entries(charts).forEach(([i, s]) => {
+    s.chart.applyOptions({width: s.el.clientWidth, height: s.el.clientHeight});
+    if (isFlow(items[i])) s.chart.timeScale().fitContent(); else applyRange(s, items[i]);
+  });
   track.scrollTo({left: cur * track.clientWidth});
 });
 </script>
