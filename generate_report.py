@@ -29,9 +29,9 @@ ASSETS = [
     dict(name="코스피 투자자별 누적 순매수", group="수급", src="naver_flow", dec=1),
     dict(name="외국인 코스피 누적 순매수 (주간)", group="수급", src="naver_flow_foreign", dec=1),
     # 주가지수
-    dict(name="나스닥", group="주가지수", sym="^IXIC", dec=2, mkt="US"),
     dict(name="코스피", group="주가지수", sym="^KS11", dec=2, mkt="KR"),
     dict(name="코스닥", group="주가지수", sym="^KQ11", dec=2, mkt="KR"),
+    dict(name="나스닥", group="주가지수", sym="^IXIC", dec=2, mkt="US"),
     dict(name="니케이225", group="주가지수", sym="^N225", dec=2, mkt="JP"),
     # 금리
     dict(name="미국채 10년", group="금리", sym="^TNX", dec=3, unit="yield", mkt="US"),
@@ -118,7 +118,10 @@ def fetch_ecos():
             if r.get("DATA_VALUE") not in (None, "")
         }
     ).sort_index()
-    return pd.DataFrame({"Open": s, "High": s, "Low": s, "Close": s})
+    # ECOS는 일별 종가만 제공 -> 시가=전일 종가, 고가/저가=시가·종가 중 큰/작은 값 (꼬리 없는 근사 캔들)
+    o = s.shift(1).fillna(s)
+    both = pd.concat([o, s], axis=1)
+    return pd.DataFrame({"Open": o, "High": both.max(axis=1), "Low": both.min(axis=1), "Close": s})
 
 
 FLOW_URL = "https://m.stock.naver.com/api/index/KOSPI/trend?bizdate={d}"
@@ -280,6 +283,7 @@ def build_flow(a):
         "start": t[0],
         "asof": t[-1],
         "last": {k: ser[k][-1] for k in ser},
+        "chg": {k: round(float(cum[k].iloc[-1] - cum[k].iloc[-2]), 3) for k in ("p", "f", "i")},  # 최신일 순매수 = 전일 대비 증감
         "series": {"t": t, **ser},
     }
 
@@ -298,7 +302,7 @@ def build_flow_foreign(a):
         "kind": "fweekly",
         "start": t[0],
         "asof": t[-1],
-        "last": {"v": round(float(v.iloc[-1]), 3), "ma4": None if pd.isna(ma4.iloc[-1]) else round(float(ma4.iloc[-1]), 3)},
+        "last": {"v": round(float(v.iloc[-1]), 3), "d": round(float(f.iloc[-1] - f.iloc[-2]), 3), "ma4": None if pd.isna(ma4.iloc[-1]) else round(float(ma4.iloc[-1]), 3)},
         "series": {
             "t": t,
             "v": [round(float(x), 3) for x in v],
@@ -372,8 +376,8 @@ def build(a):
         return build_flow(a)
     if a.get("src") == "naver_flow_foreign":
         return build_flow_foreign(a)
-    is_line = a.get("src") == "ecos"
-    df = fetch_ecos() if is_line else fetch_yf(a["sym"])
+    is_ecos = a.get("src") == "ecos"
+    df = fetch_ecos() if is_ecos else fetch_yf(a["sym"])
     df = clean(df, a.get("mkt"))
     unit = a.get("unit", "price")
     if unit == "yield" and df["Close"].max() > 20:  # 10배로 표기되는 경우 보정
@@ -386,7 +390,8 @@ def build(a):
         chg, cu = (last / prev - 1) * 100, "%"
 
     return {
-        "kind": "line" if is_line else "candle",
+        "kind": "candle",
+        "note": "한국은행은 일별 종가만 제공해서 시가는 전일 종가로, 고가·저가는 시가와 종가로 만든 캔들이에요 (꼬리 없음)" if is_ecos else None,
         "last": round(last, 4),
         "chg": round(chg, 2),
         "cu": cu,
@@ -470,13 +475,14 @@ h2{margin:2px 0 6px;font-size:22px;font-weight:700;letter-spacing:-.01em}
 .fl{display:flex;gap:14px;flex-wrap:wrap;font-size:13px;margin-top:2px}
 .fl.big{font-size:16px;margin:8px 0 4px;gap:16px}
 .fl b{font-weight:600}
+.dl{display:block;font-size:12px;font-weight:500;margin-top:1px}
 </style>
 </head>
 <body>
 <header>
   <div class="top"><button class="home" id="home">데일리 매크로 리포트</button><span id="gen"></span></div>
   <div class="ctl">
-    <span class="vc" id="vc"><button data-tf="d">일봉</button><button data-tf="w">주봉</button><button data-ind="ma">MA</button><button data-ind="bb">BB</button></span>
+    <span class="vc" id="vc"><button data-tf="d">일봉</button><button data-tf="w">주봉</button></span>
     <span class="sp"></span>
     <button id="prev" aria-label="이전">‹</button><span class="pos" id="pos">1/1</span><button id="next" aria-label="다음">›</button>
   </div>
@@ -501,12 +507,13 @@ const MA_COLORS = ['#1c6fd1', '#e03131', '#000000', '#f2b600'];
 const BB_UP = '#1c6fd1', BB_LO = '#e03131';
 const FLOW = [['개인', 'p', '#e8590c'], ['외국인', 'f', '#1c6fd1'], ['기관계', 'i', '#2f9e44']];
 const sgn = v => v > 0 ? '+' : v < 0 ? '-' : '';
+const dayChg = v => v == null ? '' : `<small class="dl ${dirCls(v)}">전일 대비 ${sgn(v)}${fmt(Math.abs(v), 2)}조</small>`;
 const isFlow = a => a.kind === 'flow' || a.kind === 'fweekly';
 const FW_COLOR = '#1c6fd1', FW_MA = '#f08c00';
-const fwTxt = (a, big) => `<div class="fl${big ? ' big' : ''}"><span><i style="color:${FW_COLOR};font-style:normal">●</i> 누적 <b class="${dirCls(a.last.v)}">${sgn(a.last.v)}${fmt(Math.abs(a.last.v), 1)}조</b></span>` +
+const fwTxt = (a, big) => `<div class="fl${big ? ' big' : ''}"><span><i style="color:${FW_COLOR};font-style:normal">●</i> 누적 <b class="${dirCls(a.last.v)}">${sgn(a.last.v)}${fmt(Math.abs(a.last.v), 1)}조</b>${big ? dayChg(a.last.d) : ''}</span>` +
   (a.last.ma4 == null ? '' : `<span><i style="color:${FW_MA};font-style:normal">●</i> 4주 이평 <b class="${dirCls(a.last.ma4)}">${sgn(a.last.ma4)}${fmt(Math.abs(a.last.ma4), 1)}조</b></span>`) + '</div>';
 const flowTxt = (a, big) => `<div class="fl${big ? ' big' : ''}">` + FLOW.map(([l, k, c]) =>
-  `<span><i style="color:${c};font-style:normal">●</i> ${l} <b class="${dirCls(a.last[k])}">${sgn(a.last[k])}${fmt(Math.abs(a.last[k]), 1)}조</b></span>`).join('') + '</div>';
+  `<span><i style="color:${c};font-style:normal">●</i> ${l} <b class="${dirCls(a.last[k])}">${sgn(a.last[k])}${fmt(Math.abs(a.last[k]), 1)}조</b>${big ? dayChg(a.chg && a.chg[k]) : ''}</span>`).join('') + '</div>';
 
 const fmt = (v, dec) => v == null ? '-' : v.toLocaleString('ko-KR', {minimumFractionDigits: dec, maximumFractionDigits: dec});
 const dirCls = v => v > 0 ? 'up' : v < 0 ? 'down' : '';
@@ -544,7 +551,7 @@ function assetSlide(a, i) {
     <div class="chart" id="ch${i}"></div><div class="legend" id="lg${i}"></div>`;
   return `<div class="grp">${a.group}</div><h2>${a.name}</h2>
     <div class="px">${priceTxt(a)}<span class="c ${dirCls(a.chg)}">${chgTxt(a)}</span></div>
-    <div class="sub">${a.asof} 종가 기준</div>
+    <div class="sub">${a.asof} 종가 기준</div>${a.note ? `<div class="sub">${a.note}</div>` : ''}
     <div class="chart" id="ch${i}"></div><div class="legend" id="lg${i}"></div>`;
 }
 
@@ -652,8 +659,6 @@ function applyAll() {
     $('#lg' + i).innerHTML = legendHtml();
   });
   document.querySelectorAll('[data-tf]').forEach(b => b.classList.toggle('on', b.dataset.tf === tf));
-  $('[data-ind=ma]').classList.toggle('on', showMA);
-  $('[data-ind=bb]').classList.toggle('on', showBB);
   document.querySelectorAll('[data-rng]').forEach(b => b.classList.toggle('on', +b.dataset.rng === rng));
 }
 
@@ -672,8 +677,6 @@ applyAll();
 
 // 컨트롤
 document.querySelectorAll('[data-tf]').forEach(b => b.onclick = () => { tf = b.dataset.tf; applyAll(); });
-$('[data-ind=ma]').onclick = () => { showMA = !showMA; applyAll(); };
-$('[data-ind=bb]').onclick = () => { showBB = !showBB; applyAll(); };
 document.querySelectorAll('[data-rng]').forEach(b => b.onclick = () => { rng = +b.dataset.rng; applyAll(); });
 $('#pan').onclick = () => { panMode = !panMode; applyPan(); };
 
