@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""뉴스 카드용 news.json 생성기.
+
+- 구글 뉴스 RSS(키 불필요)에서 주제별 최신 기사 헤드라인과 관련 기사 목록을 모읍니다.
+- 환경변수 ANTHROPIC_API_KEY가 있으면 Claude로 카드 요약/상세 요약을 만들고,
+  없으면 헤드라인 + 관련 기사 목록만 보여줍니다.
+- 이전에 만든 요약은 PREV_NEWS(이전 news.json)에서 재사용해 호출 비용을 줄입니다.
+- 어떤 경우에도 실패로 끝나지 않도록(10분마다 도는 작업이라 알림 폭탄 방지) 가능한 한 이전 결과를 유지합니다.
+"""
+import datetime as dt
+import hashlib
+import html
+import json
+import os
+import re
+import sys
+import urllib.parse
+import xml.etree.ElementTree as ET
+from email.utils import parsedate_to_datetime
+from pathlib import Path
+
+import requests
+
+KST = dt.timezone(dt.timedelta(hours=9))
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+
+# (카드 분류, 검색어) - 필요하면 여기만 고치세요.
+TOPICS = [
+    ("증시·거시", "코스피 OR 나스닥 OR 연준 OR 미국 금리 OR 원달러 환율"),
+    ("AI·반도체", "엔비디아 OR 삼성전자 OR SK하이닉스 OR 오픈AI OR 앤트로픽 OR 소프트뱅크 OR 오라클"),
+    ("원자재", "국제유가 OR 금값 OR WTI OR 구리 가격"),
+    ("코인", "비트코인 OR 이더리움"),
+]
+PER_TOPIC = 6          # 주제별 카드 수
+MAX_NEW = int(os.environ.get("NEWS_MAX_NEW", "10"))   # 한 번에 새로 요약할 최대 기사 수 (비용 상한)
+MODEL = os.environ.get("NEWS_MODEL", "claude-haiku-5-5")
+
+
+def rss_url(q):
+    return "https://news.google.com/rss/search?" + urllib.parse.urlencode(
+        {"q": q + " when:1d", "hl": "ko", "gl": "KR", "ceid": "KR:ko"}
+    )
+
+
+def clean_text(s):
+    return re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", "", s or ""))).strip()
+
+
+def parse_related(desc):
+    """구글 뉴스 description 안의 '같은 사건을 다룬 기사들' 목록."""
+    out = []
+    for m in re.finditer(r'<a\s+href="([^"]+)"[^>]*>(.*?)</a>(?:&nbsp;|\s)*(?:<font[^>]*>(.*?)</font>)?', desc or "", re.S):
+        link = html.unescape(m.group(1))
+        title = clean_text(m.group(2))
+        source = clean_text(m.group(3) or "")
+        if title and link.startswith("http"):
+            out.append({"title": title, "source": source, "link": link})
+    return out
+
+
+def fetch_topic(label, query):
+    r = requests.get(rss_url(query), headers={"User-Agent": UA}, timeout=25)
+    r.raise_for_status()
+    root = ET.fromstring(r.content)
+    items = []
+    for it in root.iterfind(".//item"):
+        title = clean_text(it.findtext("title"))
+        link = (it.findtext("link") or "").strip()
+        src_el = it.find("source")
+        source = clean_text(src_el.text) if src_el is not None else ""
+        if source and title.endswith(" - " + source):
+            title = title[: -len(source) - 3].strip()
+        try:
+            t = parsedate_to_datetime(it.findtext("pubDate")).astimezone(KST)
+        except Exception:  # noqa: BLE001
+            continue
+        if not title or not link.startswith("http"):
+            continue
+        related = [x for x in parse_related(it.findtext("description")) if x["title"] != title][:5]
+        items.append(
+            {
+                "id": hashlib.sha1(link.encode()).hexdigest()[:12],
+                "topic": label,
+                "title": title,
+                "source": source,
+                "time": t.isoformat(timespec="minutes"),
+                "link": link,
+                "related": related,
+            }
+        )
+    items.sort(key=lambda x: x["time"], reverse=True)
+    return items[:PER_TOPIC]
+
+
+def load_prev():
+    path = os.environ.get("PREV_NEWS", "")
+    if path and Path(path).exists():
+        try:
+            return json.loads(Path(path).read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001
+            return None
+    return None
+
+
+def summarize(batch):
+    """Claude로 카드 요약(summary)과 상세(detail) 생성. 실패하면 빈 dict."""
+    key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+    if not key or not batch:
+        return {}
+    lines = []
+    for x in batch:
+        rel = " / ".join(f"{r['title']} ({r['source']})" for r in x["related"])
+        lines.append(f"[{x['id']}] 분류:{x['topic']} | 제목: {x['title']} ({x['source']}, {x['time'][11:16]})" + (f" | 같은 사건의 다른 헤드라인: {rel}" if rel else ""))
+    prompt = (
+        "아래는 금융·시장 뉴스 헤드라인 목록이야. 각 기사에 대해 한국어로 요약을 만들어줘.\n"
+        "규칙:\n"
+        "- 반드시 제공된 헤드라인에 있는 정보만 사용하고, 숫자나 사실을 지어내지 마. 헤드라인에 없는 배경은 쓰지 마.\n"
+        "- summary: 카드에 보일 한 문장(60자 이내).\n"
+        "- detail: 상세 보기용 2~3문장. 헤드라인만으로 알 수 없는 건 알 수 없다고 짧게 밝혀도 돼.\n"
+        '- 결과는 JSON 배열만 출력: [{"id":"...","summary":"...","detail":"..."}]\n\n' + "\n".join(lines)
+    )
+    try:
+        r = requests.post(
+            "https://api.anthropic.com/v1/messages",
+            headers={"x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json"},
+            json={"model": MODEL, "max_tokens": 3500, "messages": [{"role": "user", "content": prompt}]},
+            timeout=90,
+        )
+        r.raise_for_status()
+        text = "".join(b.get("text", "") for b in r.json().get("content", []))
+        arr = json.loads(text[text.index("[") : text.rindex("]") + 1])
+        return {a["id"]: a for a in arr if isinstance(a, dict) and a.get("id")}
+    except Exception as e:  # noqa: BLE001
+        print(f"요약 실패(헤드라인만 표시): {str(e)[:160]}", file=sys.stderr)
+        return {}
+
+
+def main():
+    prev = load_prev()
+    items, ok = [], 0
+    for label, q in TOPICS:
+        try:
+            items += fetch_topic(label, q)
+            ok += 1
+        except Exception as e:  # noqa: BLE001
+            print(f"주제 수집 실패 {label}: {str(e)[:120]}", file=sys.stderr)
+
+    out = Path("site")
+    out.mkdir(exist_ok=True)
+    target = out / "news.json"
+
+    if ok == 0 or not items:
+        # 수집 실패: 이전 결과를 그대로 유지 (없으면 빈 목록)
+        data = prev or {"generated": dt.datetime.now(KST).isoformat(timespec="minutes"), "items": []}
+        data["stale"] = True
+        target.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        print("뉴스 수집 실패 - 이전 결과 유지")
+        return
+
+    # 제목 중복 제거 (주제가 겹치는 기사)
+    seen, uniq = set(), []
+    for x in sorted(items, key=lambda x: x["time"], reverse=True):
+        k = re.sub(r"[^0-9A-Za-z가-힣]", "", x["title"])[:30]
+        if k in seen:
+            continue
+        seen.add(k)
+        uniq.append(x)
+    items = uniq
+
+    # 이전 요약 재사용 + 새 기사만 요약
+    old = {x["id"]: x for x in (prev or {}).get("items", []) if x.get("summary")}
+    for x in items:
+        if x["id"] in old:
+            x["summary"], x["detail"] = old[x["id"]].get("summary", ""), old[x["id"]].get("detail", "")
+    todo = [x for x in items if not x.get("summary")][:MAX_NEW]
+    got = summarize(todo)
+    for x in items:
+        a = got.get(x["id"])
+        if a:
+            x["summary"], x["detail"] = str(a.get("summary", ""))[:200], str(a.get("detail", ""))[:700]
+
+    data = {
+        "generated": dt.datetime.now(KST).isoformat(timespec="minutes"),
+        "ai": bool(os.environ.get("ANTHROPIC_API_KEY", "").strip()),
+        "items": items,
+    }
+    target.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    n_sum = sum(1 for x in items if x.get("summary"))
+    print(f"뉴스 {len(items)}건 (요약 {n_sum}건, 이번에 새로 요약 {len(got)}건)")
+
+
+if __name__ == "__main__":
+    main()
