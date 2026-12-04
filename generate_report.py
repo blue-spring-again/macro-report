@@ -476,6 +476,22 @@ h2{margin:2px 0 6px;font-size:22px;font-weight:700;letter-spacing:-.01em}
 .fl.big{font-size:16px;margin:8px 0 4px;gap:16px}
 .fl b{font-weight:600}
 .dl{display:block;font-size:12px;font-weight:500;margin-top:1px}
+.nchips{display:flex;gap:6px;flex-wrap:wrap;margin:10px 0 4px}
+.nchips button,.nrefresh{font:inherit;font-size:13px;border:0;border-radius:8px;padding:6px 11px;background:var(--chip);color:var(--fg)}
+.nchips button.on{background:var(--on);color:var(--on-fg)}
+.nrefresh{margin-left:6px;padding:3px 9px;font-size:12px}
+.ncard{border:1px solid var(--line);border-radius:12px;padding:12px 13px;margin:10px 0;cursor:pointer}
+.ncard .tp{font-size:11px;color:var(--sub)}
+.ncard h3{font-size:15px;line-height:1.4;margin:3px 0 4px;font-weight:650}
+.ncard .sm{font-size:13px;line-height:1.5}
+.ncard .meta{font-size:11px;color:var(--sub);margin-top:7px;display:flex;gap:6px;flex-wrap:wrap}
+.ncard .more{margin-left:auto;color:var(--down)}
+.ncard .dt{display:none;margin-top:10px;padding-top:10px;border-top:1px solid var(--line);font-size:13px;line-height:1.55}
+.ncard.open .dt{display:block}
+.ncard .dt p{margin:0 0 8px}
+.rel a,.orig{display:block;color:var(--fg);text-decoration:none;padding:6px 0;border-bottom:1px solid var(--line)}
+.rel small{color:var(--sub)}
+.orig{color:var(--down);border:0;font-weight:600}
 </style>
 </head>
 <body>
@@ -538,6 +554,7 @@ function summarySlide() {
         : `<div class="row" data-go="${i + 1}"><span>${a.name}<small>${a.asof.slice(5)}</small></span><span class="v">${priceTxt(a)}</span><span class="c ${dirCls(a.chg)}">${chgTxt(a)}</span></div>`;
     });
   });
+  h += `<div class="grp">뉴스</div><div class="row" data-go="${items.length + 1}"><span>최신 뉴스</span><span class="sub" id="newsHint">불러오는 중…</span></div>`;
   return h;
 }
 
@@ -556,7 +573,8 @@ function assetSlide(a, i) {
 }
 
 track.innerHTML = `<section class="slide">${summarySlide()}</section>` +
-  items.map((a, i) => `<section class="slide">${assetSlide(a, i)}</section>`).join('');
+  items.map((a, i) => `<section class="slide">${assetSlide(a, i)}</section>`).join('') +
+  `<section class="slide"><div id="newsbox"><h2>최신 뉴스</h2><p class="sub">불러오는 중…</p></div></section>`;
 
 function makeChart(a, el) {
   const up = C('--up'), down = C('--down');
@@ -683,7 +701,7 @@ $('#pan').onclick = () => { panMode = !panMode; applyPan(); };
 // 차트 이동 모드: 켜면 차트를 끌어서 날짜 구간을 옮기고 핀치로 확대/축소 (이때 좌우 스와이프는 잠김)
 function applyPan() {
   const it = items[cur - 1] || {};
-  const chartPage = cur > 0 && !isFlow(it) && !it.error;
+  const chartPage = cur > 0 && cur < total - 1 && !isFlow(it) && !it.error;
   track.style.overflowX = (panMode && chartPage) ? 'hidden' : '';
   $('#pan').classList.toggle('on', panMode);
   $('#pan').textContent = panMode ? '이동 중 · 스와이프 잠금' : '차트 이동';
@@ -698,7 +716,7 @@ function applyPan() {
 
 // 슬라이드 이동
 let cur = 0;
-const total = items.length + 1;
+const total = items.length + 2;  // 요약 + 종목들 + 뉴스
 const go = n => track.scrollTo({left: Math.max(0, Math.min(total - 1, n)) * track.clientWidth, behavior: 'smooth'});
 track.addEventListener('scroll', () => {
   const n = Math.round(track.scrollLeft / track.clientWidth);
@@ -707,7 +725,7 @@ track.addEventListener('scroll', () => {
 $('#pos').textContent = `1/${total}`;
 const syncCtl = () => {
   const it = items[cur - 1] || {};
-  const chartPage = cur > 0 && !isFlow(it) && !it.error;
+  const chartPage = cur > 0 && cur < total - 1 && !isFlow(it) && !it.error;
   $('#vc').classList.toggle('off', !chartPage);
   $('#rc').classList.toggle('hide', !chartPage);
   applyPan();
@@ -734,6 +752,68 @@ $('#prev').onclick = () => go(cur - 1);
 $('#next').onclick = () => go(cur + 1);
 document.addEventListener('keydown', e => { if (e.key === 'ArrowLeft') go(cur - 1); if (e.key === 'ArrowRight') go(cur + 1); });
 document.querySelectorAll('[data-go]').forEach(r => r.onclick = () => jump(+r.dataset.go));
+
+// ===== 뉴스 페이지 (news.json을 열 때마다 새로 읽고, 열려 있는 동안 5분마다 자동 갱신) =====
+const esc = x => String(x == null ? '' : x).replace(/[&<>"']/g, c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+const safeUrl = u => /^https?:\/\//.test(u || '') ? esc(u) : '#';
+let news = null, newsTopic = '전체';
+const openCards = new Set();
+const ago = iso => {
+  const m = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 60000));
+  return m < 1 ? '방금' : m < 60 ? `${m}분 전` : m < 1440 ? `${Math.floor(m / 60)}시간 전` : `${Math.floor(m / 1440)}일 전`;
+};
+const hhmm = iso => { const d = new Date(iso); return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`; };
+
+function cardHtml(x) {
+  const open = openCards.has(x.id);
+  const rel = (x.related || []).map(r => `<a href="${safeUrl(r.link)}" target="_blank" rel="noopener">${esc(r.title)} <small>${esc(r.source)}</small></a>`).join('');
+  return `<div class="ncard${open ? ' open' : ''}" data-id="${esc(x.id)}">
+    <div class="tp">${esc(x.topic)}</div><h3>${esc(x.title)}</h3>
+    ${x.summary ? `<div class="sm">${esc(x.summary)}</div>` : ''}
+    <div class="meta"><span>${esc(x.source)}</span><span>${ago(x.time)}</span>${!x.summary && (x.related || []).length ? `<span>관련 기사 ${x.related.length}건</span>` : ''}<span class="more">${open ? '접기' : '자세히'}</span></div>
+    <div class="dt">${x.detail ? `<p>${esc(x.detail)}</p>` : ''}${rel ? `<div class="sub">관련 기사</div><div class="rel">${rel}</div>` : ''}<a class="orig" href="${safeUrl(x.link)}" target="_blank" rel="noopener">원문 보기 ›</a></div>
+  </div>`;
+}
+
+function renderNews() {
+  const box = $('#newsbox');
+  if (!news) {
+    box.innerHTML = '<h2>최신 뉴스</h2><p class="sub">뉴스를 불러오지 못했어요. 잠시 후 다시 시도해 주세요.</p><button class="nrefresh" id="nref">다시 불러오기</button>';
+    $('#nref').onclick = loadNews;
+    return;
+  }
+  const topics = ['전체', ...new Set(news.items.map(x => x.topic))];
+  if (!topics.includes(newsTopic)) newsTopic = '전체';
+  const list = news.items.filter(x => newsTopic === '전체' || x.topic === newsTopic);
+  box.innerHTML = `<h2>최신 뉴스</h2>
+    <div class="sub">${hhmm(news.generated)} 갱신 · 약 10분마다 자동 갱신${news.stale ? ' · 수집 지연 중(이전 결과)' : ''}<button class="nrefresh" id="nref">새로고침</button></div>
+    <div class="nchips">${topics.map(t => `<button data-nt="${esc(t)}" class="${t === newsTopic ? 'on' : ''}">${esc(t)}</button>`).join('')}</div>
+    ${list.map(cardHtml).join('') || '<p class="sub">표시할 뉴스가 없어요.</p>'}
+    <p class="sub">${news.ai ? '요약은 헤드라인을 바탕으로 한 AI 요약이라 틀릴 수 있어요. 정확한 내용은 원문을 확인하세요.' : '요약 없이 헤드라인과 관련 기사만 보여줘요.'}</p>`;
+  $('#nref').onclick = loadNews;
+  box.querySelectorAll('[data-nt]').forEach(b => b.onclick = () => { newsTopic = b.dataset.nt; renderNews(); });
+  box.querySelectorAll('.ncard').forEach(c => c.onclick = e => {
+    if (e.target.closest('a')) return;
+    const id = c.dataset.id;
+    openCards.has(id) ? openCards.delete(id) : openCards.add(id);
+    c.classList.toggle('open');
+    c.querySelector('.more').textContent = c.classList.contains('open') ? '접기' : '자세히';
+  });
+}
+
+async function loadNews() {
+  try {
+    const r = await fetch('news.json?t=' + Date.now(), {cache: 'no-store'});
+    if (!r.ok) throw new Error(r.status);
+    news = await r.json();
+  } catch (e) { /* 이전 결과가 있으면 그대로 둠 */ }
+  renderNews();
+  const h = $('#newsHint');
+  if (h) h.textContent = news ? `${news.items.length}건 · ${hhmm(news.generated)} 갱신` : '불러오지 못했어요';
+}
+loadNews();
+setInterval(() => { if (!document.hidden) loadNews(); }, 5 * 60 * 1000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) loadNews(); });
 
 window.addEventListener('resize', () => {
   Object.entries(charts).forEach(([i, s]) => {
